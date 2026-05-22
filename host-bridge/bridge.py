@@ -48,6 +48,7 @@ class Stats:
         self.last_humidity: float | None = None
 
     def line(self) -> str:
+        # Si no hay temperatura aún, muestra "—"; si la hay, formatea a 2 decimales
         temp = f"{self.last_temp:.2f}°C" if self.last_temp is not None else "—"
         hum = f"{self.last_humidity:.2f}%" if self.last_humidity is not None else "—"
         return (
@@ -93,6 +94,7 @@ def flush_pending(uploader: S3Uploader | None, stats: Stats) -> None:
         except (IndexError, ValueError):
             batch_start = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
 
+        # test para --dry-run, no uploader creado
         if uploader is None:
             log.info("[dry-run] no subo %s (quedará en pending/)", path.name)
             continue
