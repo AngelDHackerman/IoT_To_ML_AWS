@@ -273,5 +273,6 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+*.claude
 
 # End of https://www.toptal.com/developers/gitignore/api/python,linux,c++,windows,git,venv
