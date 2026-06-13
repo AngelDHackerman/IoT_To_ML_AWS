@@ -126,6 +126,7 @@ def main() -> int:
 
     serial_port = os.environ.get("SERIAL_PORT", "/dev/ttyS7")
     baud_rate = int(os.environ.get("BAUD_RATE", "115200"))
+    serial_settle_s = float(os.environ.get("SERIAL_SETTLE_SECONDS", "2.0"))
     device_id = os.environ.get("DEVICE_ID", "esp32-dht22-01")
     batch_seconds = int(os.environ.get("BATCH_SECONDS", "60"))
     batch_max_records = int(os.environ.get("BATCH_MAX_RECORDS", "500"))
@@ -169,6 +170,17 @@ def main() -> int:
     except serial.SerialException as exc:
         log.error("No pude abrir %s: %s", serial_port, exc)
         return 3
+
+    # Abrir el puerto suele resetear el ESP32 (toggle de DTR/RTS), que arranca
+    # escupiendo basura de boot del bootloader. Esperamos a que estabilice y
+    # descartamos el buffer de entrada para no contaminar métricas ni bronze.
+    if serial_settle_s > 0:
+        log.info(
+            "Esperando %.1fs a que el ESP32 estabilice; descarto basura de boot…",
+            serial_settle_s,
+        )
+        time.sleep(serial_settle_s)
+        ser.reset_input_buffer()
 
     batch_start = datetime.now(timezone.utc)
     batch_records = 0
