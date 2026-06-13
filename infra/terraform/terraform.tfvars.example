@@ -1,0 +1,13 @@
+# Copia a `terraform.tfvars` y ajusta. terraform.tfvars está gitignorado.
+# Todos tienen default sensato en variables.tf; sobrescribe solo lo que cambie.
+
+aws_region    = "us-east-1"
+admin_profile = "default"
+
+# En una cuenta NUEVA: cambia bucket_name (global-único) y account_id.
+account_id  = "913524903233"
+bucket_name = "iot-to-ml-bronze-913524903233"
+
+# Pon en false si prefieres gestionar la access key / el perfil a mano.
+manage_bridge_access_key = true
+write_local_profile      = true

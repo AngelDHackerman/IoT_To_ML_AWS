@@ -1,0 +1,19 @@
+# State: contiene secrets (la access key del bridge). NUNCA commitear.
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.tfstate.lock.info
+
+# Variables reales (pueden tener datos específicos de la cuenta).
+*.tfvars
+!*.tfvars.example
+
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# El lock de providers SÍ se commitea (reproducibilidad):
+# .terraform.lock.hcl  -> NO ignorar
