@@ -23,6 +23,12 @@ TLS-only, y el usuario IAM de mínimo privilegio del bridge con su access key.
 
 ## Uso
 
+> **Estado (2026-06-19):** la adopción (Escenario A) ya se ejecutó en la cuenta
+> `913524903233`: los recursos están en el state de Terraform, la access key fue
+> rotada a una gestionada por TF, y `imports.tf` se eliminó. En esta cuenta el
+> día a día es `terraform plan` / `apply` normal. El Escenario A queda como
+> referencia histórica; el B es el camino para una cuenta nueva.
+
 ### Escenario A — Adoptar lo que ya existe (esta cuenta, una sola vez)
 
 Los recursos ya se crearon a mano por CLI. `imports.tf` hace que Terraform los

@@ -54,9 +54,16 @@ resource "terraform_data" "bridge_profile" {
   triggers_replace = aws_iam_access_key.bridge[0].id
 
   provisioner "local-exec" {
+    # El secret se pasa por ENTORNO (no en la línea de comando) para que no
+    # aparezca en la salida de `terraform apply`. Nombres no estándar a propósito
+    # (no AWS_ACCESS_KEY_ID/…) para no interferir con la resolución de creds.
+    environment = {
+      BRIDGE_KEY_ID = aws_iam_access_key.bridge[0].id
+      BRIDGE_SECRET = aws_iam_access_key.bridge[0].secret
+    }
     command = <<-EOT
-      aws configure set aws_access_key_id "${aws_iam_access_key.bridge[0].id}" --profile "${var.bridge_profile_name}"
-      aws configure set aws_secret_access_key "${aws_iam_access_key.bridge[0].secret}" --profile "${var.bridge_profile_name}"
+      aws configure set aws_access_key_id "$BRIDGE_KEY_ID" --profile "${var.bridge_profile_name}"
+      aws configure set aws_secret_access_key "$BRIDGE_SECRET" --profile "${var.bridge_profile_name}"
       aws configure set region "${var.aws_region}" --profile "${var.bridge_profile_name}"
       aws configure set output json --profile "${var.bridge_profile_name}"
     EOT
