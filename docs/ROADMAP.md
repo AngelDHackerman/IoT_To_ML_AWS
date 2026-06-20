@@ -2,7 +2,9 @@
 
 Proyecto de portafolio MLOps: pipeline edge-to-cloud con detección de anomalías en sensores.
 
-**Estado hoy (2026-06-11):** firmware flasheado ✅ · lectura serial→JSON ✅ · `sqlite_store.py` escrito pero sin integrar ⚠️ · AWS sin aprovisionar ❌ · silver/gold/ML ❌
+**Estado hoy (2026-06-19):** firmware flasheado ✅ · lectura serial→JSON ✅ · AWS bronze aprovisionado + Terraform ✅ · ingesta serial→S3 real ✅ (#0.1, #0.2) · `sqlite_store.py` integrado en `bridge.py` + test de resiliencia ✅ (#1.1, #1.2) · silver/gold/ML ❌
+
+> Siguiente: **Lista 2** (WiFi/MQTT). Ver `docs/resilience_test_1_2.md` para la evidencia de tolerancia a fallos.
 
 ---
 
