@@ -1,40 +1,49 @@
 """Bridge ESP32 → S3 bronze (Fase 1 del pipeline IoT_to_ML).
 
-Lee líneas JSON por el puerto serie del ESP32, valida cada lectura,
-las acumula en un buffer local JSONL, y cada `BATCH_SECONDS` rota el
-buffer y lo sube a S3 bajo `bronze/dht22/dt=.../hh=.../`.
+Lee líneas JSON por el puerto serie del ESP32, valida cada lectura, y la
+*encola* en un buffer SQLite store-and-forward (`data/buffer.db`). Un hilo
+publicador aparte reclama lotes de la cola y los sube a S3 bajo
+`bronze/dht22/dt=.../hh=.../`.
 
-Si la subida falla, el archivo queda en `data/pending/` y se reintenta
-en el siguiente ciclo. Si el bridge se cae, los archivos `pending/`
-se procesan al reiniciar.
+Tolerancia a fallos (el corazón de Fase 1):
+- Cada lectura validada se persiste en SQLite ANTES de intentar subirla.
+- Si la subida falla por outage (sin red / credenciales), el lote vuelve a la
+  cola sin penalización y se reintenta → cero pérdida.
+- Si el proceso muere a mitad de una subida (kill -9), las filas `inflight`
+  se reincorporan a `pending` al reiniciar (`requeue_inflight`).
 
 Uso:
     python bridge.py            # lee config desde .env
-    python bridge.py --dry-run  # corre sin subir a S3 (solo buffer local)
+    python bridge.py --dry-run  # encola en SQLite pero NO sube a S3
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
 import sys
+import tempfile
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import serial
 from dotenv import load_dotenv
 
 from s3_uploader import S3Uploader
+from sqlite_store import Reading, SqliteStore
+from uploader_worker import DrainOutcome, drain_once
 from validator import validate_line
 
 log = logging.getLogger("bridge")
 
 DATA_DIR = Path(__file__).parent / "data"
-PENDING_DIR = DATA_DIR / "pending"
-CURRENT_BUFFER = DATA_DIR / "buffer-current.jsonl"
+DB_PATH = DATA_DIR / "buffer.db"
 
 
 class Stats:
@@ -42,19 +51,28 @@ class Stats:
         self.received = 0
         self.valid = 0
         self.invalid = 0
-        self.uploaded_files = 0
+        self.uploaded_batches = 0
+        self.uploaded_records = 0
         self.failed_uploads = 0
         self.last_temp: float | None = None
         self.last_humidity: float | None = None
 
-    def line(self) -> str:
+    def line(self, counts: dict[str, int] | None = None) -> str:
         # Si no hay temperatura aún, muestra "—"; si la hay, formatea a 2 decimales
         temp = f"{self.last_temp:.2f}°C" if self.last_temp is not None else "—"
         hum = f"{self.last_humidity:.2f}%" if self.last_humidity is not None else "—"
+        queue = ""
+        if counts is not None:
+            queue = (
+                f" cola[pending={counts.get('pending', 0)} "
+                f"inflight={counts.get('inflight', 0)} "
+                f"dead={counts.get('dead', 0)}]"
+            )
         return (
             f"[stats] recibidas={self.received} válidas={self.valid} "
-            f"inválidas={self.invalid} subidas={self.uploaded_files} "
-            f"fallos_upload={self.failed_uploads} última={temp} {hum}"
+            f"inválidas={self.invalid} lotes_subidos={self.uploaded_batches} "
+            f"lecturas_subidas={self.uploaded_records} fallos={self.failed_uploads}"
+            f"{queue} última={temp} {hum}"
         )
 
 
@@ -66,47 +84,76 @@ def setup_logging() -> None:
     )
 
 
-def rotate_buffer(now: datetime) -> Path | None:
-    """Renombra el buffer actual a un archivo pending/ y devuelve su ruta.
-
-    Devuelve None si el buffer estaba vacío o no existía.
-    """
-    if not CURRENT_BUFFER.exists() or CURRENT_BUFFER.stat().st_size == 0:
-        return None
-    PENDING_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = now.strftime("%Y%m%dT%H%M%SZ")
-    rotated = PENDING_DIR / f"batch-{stamp}.jsonl"
-    CURRENT_BUFFER.rename(rotated)
-    return rotated
+# -- adaptador de publicación a S3 --------------------------------------
+# El worker es agnóstico al transporte: le pasamos este callable que sabe
+# convertir un lote de Reading en un objeto S3. Mañana, IoT Core tendría el suyo.
 
 
-def flush_pending(uploader: S3Uploader | None, stats: Stats) -> None:
-    """Intenta subir todos los archivos en pending/. Borra los exitosos."""
-    if not PENDING_DIR.exists():
-        return
-    for path in sorted(PENDING_DIR.glob("batch-*.jsonl")):
-        # El nombre `batch-YYYYMMDDTHHMMSSZ.jsonl` codifica el inicio del batch.
-        try:
-            stamp = path.stem.split("batch-", 1)[1]
-            batch_start = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(
-                tzinfo=timezone.utc
+def s3_publish(uploader: S3Uploader, readings: list[Reading]) -> str:
+    """Escribe el lote a un JSONL temporal y lo sube a S3. Devuelve la clave."""
+    # Particiona por el momento de encolado de la 1ª lectura del lote.
+    batch_start = datetime.fromisoformat(readings[0].created_at)
+    batch_id = readings[0].id
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".jsonl", delete=False, encoding="utf-8"
+    ) as tf:
+        for r in readings:
+            tf.write(json.dumps(r.payload, separators=(",", ":")) + "\n")
+        tmp_path = Path(tf.name)
+    try:
+        return uploader.upload(tmp_path, batch_start, batch_id=batch_id)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _apply_outcome(outcome: DrainOutcome, stats: Stats, drain_interval: int) -> None:
+    if outcome.uploaded_batches:
+        stats.uploaded_batches += outcome.uploaded_batches
+        stats.uploaded_records += outcome.uploaded_records
+        log.info(
+            "Subidas %d lecturas en %d lote(s)",
+            outcome.uploaded_records,
+            outcome.uploaded_batches,
+        )
+    if outcome.failed:
+        stats.failed_uploads += 1
+        if outcome.transient:
+            log.warning(
+                "Subida falló (transitorio: %s); lote de vuelta a pending, "
+                "reintento en ~%ds",
+                outcome.error,
+                drain_interval,
             )
-        except (IndexError, ValueError):
-            batch_start = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        else:
+            log.error(
+                "Subida falló (permanente: %s); %d lectura(s) → dead-letter",
+                outcome.error,
+                outcome.dead,
+            )
 
-        # test para --dry-run, no uploader creado
-        if uploader is None:
-            log.info("[dry-run] no subo %s (quedará en pending/)", path.name)
-            continue
 
-        try:
-            s3_uri = uploader.upload(path, batch_start)
-            log.info("Subido %s → %s", path.name, s3_uri)
-            path.unlink()
-            stats.uploaded_files += 1
-        except Exception:
-            stats.failed_uploads += 1
-            log.warning("Falló subida de %s; queda en pending/ para reintentar", path.name)
+def run_uploader_thread(
+    store: SqliteStore,
+    publish,
+    batch_size: int,
+    drain_interval: int,
+    stats: Stats,
+    stop_event: threading.Event,
+) -> None:
+    """Loop del hilo publicador: drena la cola cada `drain_interval` segundos."""
+    log.info(
+        "Hilo publicador arrancado (lote≤%d, intervalo=%ds)",
+        batch_size,
+        drain_interval,
+    )
+    while not stop_event.is_set():
+        outcome = drain_once(
+            store, publish, batch_size, should_stop=stop_event.is_set
+        )
+        _apply_outcome(outcome, stats, drain_interval)
+        # Espera interrumpible: despierta al instante si llega la señal de parada.
+        stop_event.wait(drain_interval)
+    log.info("Hilo publicador detenido")
 
 
 def parse_args() -> argparse.Namespace:
@@ -114,7 +161,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="No sube a S3; solo escribe el buffer local y rota a pending/",
+        help="Encola en SQLite pero NO sube a S3 (no arranca el hilo publicador)",
     )
     return p.parse_args()
 
@@ -128,14 +175,28 @@ def main() -> int:
     baud_rate = int(os.environ.get("BAUD_RATE", "115200"))
     serial_settle_s = float(os.environ.get("SERIAL_SETTLE_SECONDS", "2.0"))
     device_id = os.environ.get("DEVICE_ID", "esp32-dht22-01")
-    batch_seconds = int(os.environ.get("BATCH_SECONDS", "60"))
+    drain_interval = int(os.environ.get("BATCH_SECONDS", "60"))
     batch_max_records = int(os.environ.get("BATCH_MAX_RECORDS", "500"))
+    max_retries = int(os.environ.get("MAX_RETRIES", "5"))
 
-    uploader: S3Uploader | None = None
+    # La cola persistente: se crea/abre antes que nada para no perder lecturas.
+    store = SqliteStore(DB_PATH, max_retries=max_retries)
+    requeued = store.requeue_inflight()
+    if requeued:
+        log.info(
+            "Recuperadas %d lecturas 'inflight' de una corrida anterior → pending",
+            requeued,
+        )
+
+    publish = None
     if not args.dry_run:
         bucket = os.environ.get("S3_BUCKET", "").strip()
         if not bucket or bucket.endswith("CAMBIAME"):
-            log.error("S3_BUCKET no está configurado en .env. Aborta (usa --dry-run para probar sin AWS).")
+            log.error(
+                "S3_BUCKET no está configurado en .env. Aborta "
+                "(usa --dry-run para probar sin AWS)."
+            )
+            store.close()
             return 2
         uploader = S3Uploader(
             bucket=bucket,
@@ -143,23 +204,17 @@ def main() -> int:
             region=os.environ.get("AWS_REGION", "us-east-1"),
             device_id=device_id,
         )
+        publish = partial(s3_publish, uploader)
         log.info("S3 destino: s3://%s/%s/", bucket, uploader.prefix)
     else:
-        log.info("Corriendo en --dry-run: no se subirá nada a S3")
-
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        log.info("Corriendo en --dry-run: encolo en %s pero NO subo a S3", DB_PATH.name)
 
     stats = Stats()
-    # Subir lo que haya quedado de una corrida anterior antes de empezar a leer.
-    flush_pending(uploader, stats)
-
-    stop = False
+    stop_event = threading.Event()
 
     def _shutdown(_signum, _frame):
-        nonlocal stop
         log.info("Señal recibida; cerrando ordenadamente…")
-        stop = True
+        stop_event.set()
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
@@ -169,6 +224,7 @@ def main() -> int:
         ser = serial.Serial(serial_port, baud_rate, timeout=1)
     except serial.SerialException as exc:
         log.error("No pude abrir %s: %s", serial_port, exc)
+        store.close()
         return 3
 
     # Abrir el puerto suele resetear el ESP32 (toggle de DTR/RTS), que arranca
@@ -182,13 +238,23 @@ def main() -> int:
         time.sleep(serial_settle_s)
         ser.reset_input_buffer()
 
-    batch_start = datetime.now(timezone.utc)
-    batch_records = 0
+    # Arranca el hilo publicador (salvo en dry-run). daemon=True: si el proceso
+    # muere, no bloquea la salida; las filas inflight se recuperan al reiniciar.
+    uploader_thread: threading.Thread | None = None
+    if publish is not None:
+        uploader_thread = threading.Thread(
+            target=run_uploader_thread,
+            args=(store, publish, batch_max_records, drain_interval, stats, stop_event),
+            name="uploader",
+            daemon=True,
+        )
+        uploader_thread.start()
+
     last_stats_print = time.monotonic()
 
     try:
         with ser:
-            while not stop:
+            while not stop_event.is_set():
                 raw = ser.readline().decode("utf-8", errors="replace")
                 if raw:
                     stats.received += 1
@@ -198,44 +264,29 @@ def main() -> int:
                         record["device_id"] = device_id
                         # ingest_ts en el host para luego medir lag end-to-end en silver.
                         record["ingest_ts_ms"] = int(time.time() * 1000)
-                        with CURRENT_BUFFER.open("a", encoding="utf-8") as f:
-                            import json  # tardío para no pagar el import si no hay datos
-
-                            f.write(json.dumps(record) + "\n")
+                        store.enqueue(record)
                         stats.valid += 1
                         stats.last_temp = float(record["temperature_c"])
                         stats.last_humidity = float(record["humidity_pct"])
-                        batch_records += 1
                     else:
                         stats.invalid += 1
                         log.debug("Línea inválida: %s", result.reason)
 
-                now = datetime.now(timezone.utc)
-                elapsed = (now - batch_start).total_seconds()
-                should_rotate = elapsed >= batch_seconds or batch_records >= batch_max_records
-                if should_rotate and batch_records > 0:
-                    rotated = rotate_buffer(batch_start)
-                    if rotated is not None:
-                        log.info(
-                            "Rotado batch (%d registros en %.1fs) → %s",
-                            batch_records,
-                            elapsed,
-                            rotated.name,
-                        )
-                        flush_pending(uploader, stats)
-                    batch_start = now
-                    batch_records = 0
-
                 if time.monotonic() - last_stats_print > 10:
-                    log.info(stats.line())
+                    log.info(stats.line(store.counts()))
                     last_stats_print = time.monotonic()
     finally:
-        # Al cerrar, rotar lo que tengamos y dejarlo en pending para próxima corrida.
-        rotated = rotate_buffer(batch_start)
-        if rotated is not None:
-            log.info("Cierre: dejé el buffer pendiente en %s", rotated.name)
-            flush_pending(uploader, stats)
-        log.info("Final %s", stats.line())
+        stop_event.set()
+        if uploader_thread is not None:
+            # Le damos un margen para terminar un drenado en curso.
+            uploader_thread.join(timeout=10)
+            if uploader_thread.is_alive():
+                log.warning(
+                    "El hilo publicador no terminó a tiempo; sus filas quedan "
+                    "'inflight' y se recuperan al reiniciar."
+                )
+        log.info("Final %s", stats.line(store.counts()))
+        store.close()
 
     return 0
 
